@@ -1,0 +1,225 @@
+---
+title: "Catholic Versus Public Schools: Academic Tracking as a Mediator of Math Achievement"
+author: "Katy Patterson and Adam Polen"
+date: "December 17, 2026"
+output: html_document
+---
+
+This file has the R code for our LEAD 8100 multilevel mediation analysis.
+It uses High School and Beyond (HSB) data: 7,185 students in 160 public and Catholic schools.
+Run the chunks in order from top to bottom. `HSB.xlsx` must be in the same folder as this file.
+
+## Step 0. Install packages (only needed ONCE on your computer).
+
+Run this chunk by hand the first time only (click its green arrow). It is set to `eval = FALSE` so it does not reinstall the packages when you knit.
+
+```{r step0, eval = FALSE}
+install.packages(c("readxl", "dplyr", "lme4", "lmerTest", "car"))
+```
+
+## Step 1. Load packages (needed EVERY time you open R)
+
+```{r step1}
+library(readxl)
+library(dplyr)
+library(lme4)
+library(lmerTest)   # adds Satterthwaite df and p-values to lmer()
+library(car)        # for vif()
+```
+
+## Step 2. Read the data  (Appendix C0)
+
+HSB.xlsx must be in your working directory. If you are not sure
+where that is, replace the line below with:
+`HSB <- readxl::read_excel(file.choose())`
+and a window will open so you can click on the file.
+
+```{r step2}
+HSB <- readxl::read_excel("HSB.xlsx")
+
+names(HSB)   # check: you should see SCHOOL, SECTOR, MATHACH, PRACAD
+
+mediation_students <- HSB |>
+  dplyr::transmute(
+    SchoolID = factor(SCHOOL),
+    SECTOR   = as.numeric(SECTOR),
+    MATHACH  = as.numeric(MATHACH),
+    PRACAD   = as.numeric(PRACAD)
+  ) |>
+  dplyr::filter(complete.cases(SchoolID, SECTOR, MATHACH, PRACAD)) |>
+  dplyr::mutate(SchoolID = droplevels(SchoolID))
+
+# Check that SECTOR and PRACAD are constant within each school
+school_level_check <- mediation_students |>
+  dplyr::group_by(SchoolID) |>
+  dplyr::summarise(n_sector = dplyr::n_distinct(SECTOR),
+                   n_pracad = dplyr::n_distinct(PRACAD), .groups = "drop")
+print(school_level_check)
+# Every school should show 1 and 1:
+all(school_level_check$n_sector == 1 & school_level_check$n_pracad == 1)
+
+# One row per school (N = 160)
+mediation_schools <- mediation_students |>
+  dplyr::distinct(SchoolID, SECTOR, PRACAD)
+
+print(c(Students = nrow(mediation_students),          # 7,185
+        Schools  = nrow(mediation_schools),           # 160
+        Public_schools   = sum(mediation_schools$SECTOR == 0),   # 90
+        Catholic_schools = sum(mediation_schools$SECTOR == 1)))  # 70
+
+# Grand-mean center PRACAD using the 160 schools (M = .514)
+mediation_pracad_mean <- mean(mediation_schools$PRACAD, na.rm = TRUE)
+mediation_pracad_mean
+
+mediation_students <- mediation_students |>
+  dplyr::mutate(PRACAD_c = PRACAD - mediation_pracad_mean)
+mediation_schools <- mediation_schools |>
+  dplyr::mutate(PRACAD_c = PRACAD - mediation_pracad_mean)
+```
+
+## Step 3. Descriptive statistics  (Tables 3 and 4)
+
+```{r step3}
+# Table 3
+mediation_students |>
+  dplyr::summarise(N = dplyr::n(), M = mean(MATHACH), SD = sd(MATHACH),
+                   Min = min(MATHACH), Max = max(MATHACH))
+mediation_schools |>
+  dplyr::summarise(N = dplyr::n(),
+                   PRACAD_M = mean(PRACAD), PRACAD_SD = sd(PRACAD),
+                   SECTOR_M = mean(SECTOR), SECTOR_SD = sd(SECTOR))
+
+# Collapse students to school means (used for Table 4 and Appendix A)
+schools <- mediation_students |>
+  dplyr::group_by(SchoolID) |>
+  dplyr::summarise(meanpost = mean(MATHACH),
+                   SECTOR   = dplyr::first(SECTOR),
+                   PRACAD   = dplyr::first(PRACAD), .groups = "drop")
+nrow(schools)   # 160
+
+# Table 4: school mean math achievement by sector
+schools |>
+  dplyr::group_by(SECTOR) |>
+  dplyr::summarise(n = dplyr::n(), M = mean(meanpost), SD = sd(meanpost),
+                   Min = min(meanpost), Max = max(meanpost))
+```
+
+## Step 4. Assumption checks at Level 2  (Appendix A)
+
+```{r step4}
+assump <- lm(meanpost ~ SECTOR + PRACAD, data = schools)
+summary(assump)
+vif(assump)                     # A1: VIF (should be about 1.83)
+1 / vif(assump)                 # tolerance (about .55)
+cor(schools$SECTOR, schools$PRACAD)   # r = .67
+
+# A2: Residuals vs. fitted values
+plot(fitted(assump), resid(assump),
+     xlab = "Fitted values", ylab = "Residuals",
+     main = "Level 2 Residuals vs. Fitted Values")
+abline(h = 0, lty = 2)
+
+# A3: Normal Q-Q plot and Shapiro-Wilk test
+qqnorm(resid(assump)); qqline(resid(assump))
+shapiro.test(resid(assump))
+```
+
+## Step 5. Unconditional (null) model and ICC  (Appendix B1)
+
+```{r step5}
+m0 <- lmerTest::lmer(MATHACH ~ 1 + (1 | SchoolID),
+                     data = mediation_students, REML = FALSE)
+summary(m0)
+
+tau_uncond   <- as.data.frame(VarCorr(m0))$vcov[1]   # 8.55
+sigma2_uncond <- as.data.frame(VarCorr(m0))$vcov[2]  # 39.15
+ICC <- tau_uncond / (tau_uncond + sigma2_uncond)
+ICC                                                  # about .18
+```
+
+## Step 6. Model 1 -- c path: total association  (Appendix C1, Table 5)
+
+```{r step6}
+total_sector_model <- lmerTest::lmer(
+  MATHACH ~ SECTOR + (1 | SchoolID),
+  data = mediation_students, REML = FALSE)
+summary(total_sector_model)
+confint(total_sector_model, method = "Wald")   # 95% Wald CIs
+
+# Effect size: c divided by total SD from the null model
+c_est <- fixef(total_sector_model)["SECTOR"]
+c_est / sqrt(tau_uncond + sigma2_uncond)       # about 0.41
+```
+
+## Step 7. Model 2 -- a path: SECTOR predicting PRACAD  (Appendix C2, Table 6)
+
+```{r step7}
+sector_to_pracad_model <- lm(PRACAD ~ SECTOR, data = mediation_schools)
+summary(sector_to_pracad_model)
+confint(sector_to_pracad_model)
+```
+
+## Step 8. Model 3 -- b and c' paths  (Appendix C3, Table 7)
+
+```{r step8}
+mediator_adjusted_model <- lmerTest::lmer(
+  MATHACH ~ SECTOR + PRACAD_c + (1 | SchoolID),
+  data = mediation_students, REML = FALSE)
+summary(mediator_adjusted_model)
+confint(mediator_adjusted_model, method = "Wald")
+lme4::isSingular(mediator_adjusted_model)   # should be FALSE
+```
+
+## Step 9. Level 2 R-squared  (Appendix B2)
+
+```{r step9}
+tau_cond   <- as.data.frame(VarCorr(mediator_adjusted_model))$vcov[1]  # 4.19
+tau_model1 <- as.data.frame(VarCorr(total_sector_model))$vcov[1]       # 6.58
+
+(tau_uncond - tau_cond)   / tau_uncond   # Model 3: about .51
+(tau_uncond - tau_model1) / tau_uncond   # Model 1 (sector alone): about .23
+```
+
+## Step 10. Path estimates and Sobel test  (Appendix C4, Tables 8 and 9)
+
+```{r step10}
+path_estimate <- function(fitted_model, term) {
+  result <- coef(summary(fitted_model))[term, ]
+  c(B  = unname(result["Estimate"]),
+    SE = unname(result["Std. Error"]),
+    t  = if ("t value" %in% names(result)) unname(result["t value"]) else NA_real_,
+    p  = if ("Pr(>|t|)" %in% names(result)) unname(result["Pr(>|t|)"]) else NA_real_)
+}
+
+mediation_paths <- rbind(
+  a_SECTOR_to_PRACAD  = path_estimate(sector_to_pracad_model, "SECTOR"),
+  b_PRACAD_to_MATHACH = path_estimate(mediator_adjusted_model, "PRACAD_c"),
+  c_total             = path_estimate(total_sector_model, "SECTOR"),
+  c_prime             = path_estimate(mediator_adjusted_model, "SECTOR"))
+print(mediation_paths, digits = 4)
+
+a    <- mediation_paths["a_SECTOR_to_PRACAD", "B"]
+b    <- mediation_paths["b_PRACAD_to_MATHACH", "B"]
+SE_a <- mediation_paths["a_SECTOR_to_PRACAD", "SE"]
+SE_b <- mediation_paths["b_PRACAD_to_MATHACH", "SE"]
+
+indirect_effect <- unname(a * b)
+indirect_SE     <- sqrt(b^2 * SE_a^2 + a^2 * SE_b^2)
+indirect_z      <- indirect_effect / indirect_SE
+indirect_p      <- 2 * pnorm(abs(indirect_z), lower.tail = FALSE)
+
+indirect_results <- c(Indirect_effect = indirect_effect, Sobel_SE = indirect_SE,
+                      z = indirect_z, p = indirect_p,
+                      CI_lower = indirect_effect - 1.96 * indirect_SE,
+                      CI_upper = indirect_effect + 1.96 * indirect_SE)
+print(indirect_results, digits = 4)
+
+effect_comparison <- c(
+  c_total = mediation_paths["c_total", "B"],
+  c_prime = mediation_paths["c_prime", "B"],
+  Difference_c_minus_c_prime =
+    mediation_paths["c_total", "B"] - mediation_paths["c_prime", "B"],
+  Indirect_effect   = indirect_effect,
+  Proportion_mediated = indirect_effect / mediation_paths["c_total", "B"])
+print(effect_comparison, digits = 4)
+```
